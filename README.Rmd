@@ -64,5 +64,9 @@ The package is structured as follows:
 ## Examples
 For an example use of the package, please see the vignette using `vignette('HMMoce')`.
 
+## AI Assistance Disclaimer
+
+Portions of code modernization, refactoring (including `terra` migration), documentation, and unit tests in version 2.0.0 were developed with the assistance of Google Gemini models (Gemini 4 Carbon, Gemini 4 Argon, and Gemini 3.8 Flash). All code, mathematical formulations, and outputs were reviewed and verified by human maintainers.
+
 [![Travis-CI Build Status](https://travis-ci.org/camrinbraun/HMMoce.svg?branch=master)](https://travis-ci.org/camrinbraun/HMMoce)
 
