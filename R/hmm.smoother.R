@@ -41,6 +41,54 @@ hmm.smoother <- function(f, L, K, P){
   
 }
 
+build_sep_kernel_ops <- function(K_mat, nx, ny) {
+  K_mat <- as.matrix(K_mat)
+  sv <- svd(K_mat)
+  r_use <- if (length(sv$d) == 1L || sv$d[2] < 1e-4 * sv$d[1]) {
+    1L
+  } else if (length(sv$d) == 2L || sv$d[3] < 1e-3 * sv$d[1]) {
+    2L
+  } else {
+    0L
+  }
+  if (r_use == 0L) return(NULL)
+  build_toeplitz_1d <- function(n, kvec) {
+    lk <- length(kvec)
+    ctr <- floor(lk / 2) + 1L
+    idx <- outer(seq_len(n), seq_len(n), "-") + ctr
+    valid <- idx >= 1L & idx <= lk
+    Tmat <- matrix(0, n, n)
+    Tmat[valid] <- kvec[idx[valid]]
+    Tmat
+  }
+  ops_r <- vector("list", r_use)
+  for (rk in seq_len(r_use)) {
+    u_vec <- sqrt(sv$d[rk]) * sv$u[, rk]
+    v_vec <- sqrt(sv$d[rk]) * sv$v[, rk]
+    ops_r[[rk]] <- list(
+      Tv = build_toeplitz_1d(nx, v_vec),
+      Tu_t = t(build_toeplitz_1d(ny, u_vec))
+    )
+  }
+  ops_r
+}
+
+apply_sep_kernel <- function(M, ops_r, K_cimg = NULL) {
+  if (!is.null(ops_r)) {
+    res <- ops_r[[1]]$Tv %*% M %*% ops_r[[1]]$Tu_t
+    if (length(ops_r) > 1L) {
+      for (rk in 2:length(ops_r)) {
+        res <- res + (ops_r[[rk]]$Tv %*% M %*% ops_r[[rk]]$Tu_t)
+      }
+    }
+    res[res < 0] <- 0
+    res
+  } else {
+    p_img <- imager::as.cimg(t(M))
+    t(as.matrix(imager::convolve(p_img, K_cimg)))
+  }
+}
+
 hmm.smoother1 <- function(f, L, K, P=NULL){
   ## Smoothing the filtered estimates
   ## The equations for smoothing are presented in Pedersen et al. 2011, Oikos, Appendix
@@ -49,34 +97,38 @@ hmm.smoother1 <- function(f, L, K, P=NULL){
   row <- dim(f$phi)[3]
   col <- dim(f$phi)[4]
   
+  sep_ops <- vector("list", m)
   for (ii in 1:m){
-    # convert movement kernels from matrix to cimg for convolution
-    K[[ii]] <- imager::as.cimg(K[[ii]])
+    sep_ops[[ii]] <- build_sep_kernel_ops(K[[ii]], row, col)
+    if (is.null(sep_ops[[ii]])) K[[ii]] <- imager::as.cimg(K[[ii]])
   }
 
   smooth <- array(0, dim = dim(f$phi))
-  smooth[,T,,] <- f$phi[,T,,]
+  sum_phi_T <- sum(f$phi[,T,,], na.rm = TRUE)
+  if (is.finite(sum_phi_T) && sum_phi_T > 0) {
+    smooth[,T,,] <- f$phi[,T,,] / sum_phi_T
+  } else {
+    sum_LT <- max(sum(L[T,,], na.rm = TRUE), 1e-300)
+    for (ii in 1:m) smooth[ii,T,,] <- L[T,,] / (m * sum_LT)
+  }
   
   ## create empty lists for upcoming vars
-  p <- list(); Rp <- list(); post <- list()
+  Rp <- vector("list", m); post <- vector("list", m)
   
   for(t in T:2){
     
-    RAT <- smooth[,t,,] / (f$pred[,t,,] + 1e-15)
+    RAT <- smooth[,t,,] / pmax(f$pred[,t,,], 1e-300)
     ## preserve the same array dims even if m == 1
-    if (m == 1) RAT <- abind::abind(RAT, RAT, along = 0)[1,,, drop=F]
+    if (m == 1) RAT <- array(RAT, dim = c(1L, dim(RAT)))
 
     for (ii in 1:m){
-      
       # convolve today's smoother prediction with movement kernel
-      p[[ii]] = imager::as.cimg(t(RAT[ii,,]))
-      Rp[[ii]] <- t(as.matrix(imager::convolve(p[[ii]], K[[ii]])))
-          
+      Rp[[ii]] <- apply_sep_kernel(RAT[ii,,], sep_ops[[ii]], K[[ii]])
     }
 
     # multiply by transition probability 
     if (m == 1){
-      post[[ii]] <- matrix(Rp[[1]], row, col)
+      post[[1]] <- matrix(Rp[[1]], row, col)
       
     } else if (m == 2){
       post[[1]] <- matrix(P[1,1] * Rp[[1]] + P[1,2] * Rp[[2]], row, col)
@@ -88,44 +140,19 @@ hmm.smoother1 <- function(f, L, K, P=NULL){
       print('Skipping mult trans prob')
     }
 
-    if (T == t){
+    for (ii in 1:m){
+      post[[ii]] <- post[[ii]] * f$phi[ii,t-1,,]
+    }
+    fac <- sum(vapply(post, sum, numeric(1), na.rm = TRUE))
+    if (is.finite(fac) && fac > 0) {
       for (ii in 1:m){
-        post[[ii]] <- f$phi[1,t,,] * 0
-        if (ii == 1) post[[1]] <- L[t,,]
-        fac <- sum(unlist(lapply(post, FUN = function(x) sum(x, na.rm = T))))
-        if (fac < 1e-200) fac <- 1e-200 ## added to prevent fac == 0
-        smooth[ii,t,,] <- post[[ii]] / fac
-        post[[ii]] <- post[[ii]] * f$phi[ii,t-1,,]
-        fac <- sum(unlist(lapply(post, FUN = function(x) sum(x, na.rm = T))))
-        if (fac < 1e-200) fac <- 1e-200 ## added to prevent fac == 0
         smooth[ii,t-1,,] <- post[[ii]] / fac
-        
-        #post1 <- f$phi[1,t,,] * 0
-        #post2 <- L[t,,]
-        #fac <- sum(as.vector(post1)) + sum(as.vector(post2))
-        #smooth[1,t,,] <- post1 / fac
-        #smooth[2,t,,] <- post2 / fac 
-        #post1 <- post1 * f$phi[1,t-1,,]
-        #post2 <- post2 * f$phi[2,t-1,,]
-        #fac <- sum(as.vector(post1)) + sum(as.vector(post2))
-        #smooth[1,t-1,,] <- post1 / fac
-        #smooth[2,t-1,,] <- post2 / fac
       }
-        
-    } else{
-      for (ii in 1:m){
-        
-        post[[ii]] <- post[[ii]] * f$phi[ii,t-1,,]
-        fac <- sum(unlist(lapply(post, FUN = function(x) sum(x, na.rm = T))))
-        #fac <- sum(as.vector(post[[1]])) + sum(as.vector(post[[2]]))
-        smooth[ii,t-1,,] <- post[[ii]] / fac
-        #post1 <- post1 * f$phi[1,t-1,,]
-        #post2 <- post2 * f$phi[2,t-1,,]
-        #fac <- sum(as.vector(post1)) + sum(as.vector(post2))
-        #smooth[1,t-1,,] <- post1 / fac
-        #smooth[2,t-1,,] <- post2 / fac
+    } else {
+      sum_phi_prev <- sum(f$phi[,t-1,,], na.rm = TRUE)
+      if (is.finite(sum_phi_prev) && sum_phi_prev > 0) {
+        smooth[,t-1,,] <- f$phi[,t-1,,] / sum_phi_prev
       }
-      
     }
   }
   
@@ -141,46 +168,40 @@ hmm.smoother2 <- function(f, K1, K2, L, P){
   row <- dim(f$phi)[3]
   col <- dim(f$phi)[4]
   
-  # convert movement kernel from matrix to cimg for convolution
-  K1 <- imager::as.cimg(K1)
-  K2 <- imager::as.cimg(K2)
+  sep_ops1 <- build_sep_kernel_ops(K1, row, col)
+  sep_ops2 <- build_sep_kernel_ops(K2, row, col)
+  if (is.null(sep_ops1)) K1 <- imager::as.cimg(K1)
+  if (is.null(sep_ops2)) K2 <- imager::as.cimg(K2)
   
   smooth <- array(0, dim = dim(f$phi))
-  smooth[,T,,] <- f$phi[,T,,]
-  
-  #smooth <- f$phi  #default; fill in as the prediction step.
+  sum_phi_T <- sum(f$phi[,T,,], na.rm = TRUE)
+  if (is.finite(sum_phi_T) && sum_phi_T > 0) {
+    smooth[,T,,] <- f$phi[,T,,] / sum_phi_T
+  } else {
+    sum_LT <- max(sum(L[T,,], na.rm = TRUE), 1e-300)
+    smooth[1,T,,] <- L[T,,] / (2 * sum_LT)
+    smooth[2,T,,] <- L[T,,] / (2 * sum_LT)
+  }
   
   for(t in T:2){
-    RAT <- smooth[,t,,] / (f$pred[,t,,] + 1e-15)
+    RAT <- smooth[,t,,] / pmax(f$pred[,t,,], 1e-300)
     
     # convolve today's smoother prediction with movement kernel
-    p1 = imager::as.cimg(t(RAT[1,,]))
-    Rp1 <- imager::convolve(p1, K1)
-    p2 = imager::as.cimg(t(RAT[2,,]))
-    Rp2 <- imager::convolve(p2, K2)
-    Rp1 = t(as.matrix(Rp1))
-    Rp2 = t(as.matrix(Rp2))
+    Rp1 <- apply_sep_kernel(RAT[1,,], sep_ops1, K1)
+    Rp2 <- apply_sep_kernel(RAT[2,,], sep_ops2, K2)
     
-    post1 <- matrix(P[1,1] * Rp1 + P[1,2] * Rp2, row, col)
-    post2 <- matrix(P[2,1] * Rp1 + P[2,2] * Rp2, row, col)
+    post1 <- matrix(P[1,1] * Rp1 + P[1,2] * Rp2, row, col) * f$phi[1,t-1,,]
+    post2 <- matrix(P[2,1] * Rp1 + P[2,2] * Rp2, row, col) * f$phi[2,t-1,,]
     
-    if(T == t){
-      post1 <- f$phi[1,t,,] * 0
-      post2 <- L[t,,]
-      fac <- sum(as.vector(post1)) + sum(as.vector(post2))
-      smooth[1,t,,] <- post1 / fac
-      smooth[2,t,,] <- post2 / fac 
-      post1 <- post1 * f$phi[1,t-1,,]
-      post2 <- post2 * f$phi[2,t-1,,]
-      fac <- sum(as.vector(post1)) + sum(as.vector(post2))
+    fac <- sum(post1, na.rm = TRUE) + sum(post2, na.rm = TRUE)
+    if (is.finite(fac) && fac > 0) {
       smooth[1,t-1,,] <- post1 / fac
       smooth[2,t-1,,] <- post2 / fac
-    }else{
-      post1 <- post1 * f$phi[1,t-1,,]
-      post2 <- post2 * f$phi[2,t-1,,]
-      fac <- sum(as.vector(post1)) + sum(as.vector(post2))
-      smooth[1,t-1,,] <- post1 / fac
-      smooth[2,t-1,,] <- post2 / fac
+    } else {
+      sum_phi_prev <- sum(f$phi[,t-1,,], na.rm = TRUE)
+      if (is.finite(sum_phi_prev) && sum_phi_prev > 0) {
+        smooth[,t-1,,] <- f$phi[,t-1,,] / sum_phi_prev
+      }
     }
   }
   
