@@ -9,9 +9,10 @@
 #' @param meta_row Data frame containing tag metadata (instrument_name, platform, etc.)
 #' @param out_file Destination path for the .txt eTUFF file
 #' @param obs_types_url Optional custom URL/path to eTUFF-ObservationTypes.csv
+#' @param meta_types_url Optional custom URL/path to eTagMetadataInventory.csv
 #' @return An object of class \code{etuff}
 #' @export
-microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_url = NULL) {
+microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_url = NULL, meta_types_url = NULL) {
   for (pkg in c("readxl", "reshape2", "data.table", "tags2etuff")) {
     if (!requireNamespace(pkg, quietly = TRUE)) {
       stop("Package '", pkg, "' is required for microwave_to_etuff().", call. = FALSE)
@@ -34,10 +35,44 @@ microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_
   obsTypes <- tryCatch(
     read.csv(obs_types_url, stringsAsFactors = FALSE),
     error = function(e) {
-      stop("Unable to download obsTypes from: ", obs_types_url, "\nDetails: ", e$message)
+      if (requireNamespace("curl", quietly = TRUE)) {
+        tryCatch({
+          h <- curl::new_handle(ssl_verifypeer = FALSE)
+          req <- curl::curl_fetch_memory(obs_types_url, handle = h)
+          read.csv(text = rawToChar(req$content), stringsAsFactors = FALSE)
+        }, error = function(e2) {
+          stop("Unable to download obsTypes from: ", obs_types_url, "\nDetails: ", e2$message)
+        })
+      } else {
+        stop("Unable to download obsTypes from: ", obs_types_url, "\nDetails: ", e$message)
+      }
     }
   )
   if (names(obsTypes)[1] != "VariableID") names(obsTypes)[1] <- "VariableID"
+
+  # 1b. Fetch metaTypes mapping ------------------------------------------------
+  if (is.null(meta_types_url)) {
+    meta_types_url <- "https://raw.githubusercontent.com/camrinbraun/tagbase/master/eTagMetadataInventory.csv"
+  }
+  metaTypes <- tryCatch(
+    read.csv(meta_types_url, stringsAsFactors = FALSE),
+    error = function(e) {
+      if (requireNamespace("curl", quietly = TRUE)) {
+        tryCatch({
+          h <- curl::new_handle(ssl_verifypeer = FALSE)
+          req <- curl::curl_fetch_memory(meta_types_url, handle = h)
+          read.csv(text = rawToChar(req$content), stringsAsFactors = FALSE)
+        }, error = function(e2) {
+          stop("Unable to download metaTypes from: ", meta_types_url, "\nDetails: ", e2$message)
+        })
+      } else {
+        stop("Unable to download metaTypes from: ", meta_types_url, "\nDetails: ", e$message)
+      }
+    }
+  )
+  if (!is.null(metaTypes) && "Necessity" %in% names(metaTypes)) {
+    metaTypes$Necessity[which(metaTypes$AttributeID %in% c(3, 8, 100, 101, 200, 302, 400:404))] <- "recommended"
+  }
 
   # Standardize / populate required metadata attributes
   meta_row <- as.data.frame(meta_row, stringsAsFactors = FALSE)
@@ -166,6 +201,38 @@ microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_
     }
   }
 
+  # 5b. Extract High-Rate (HR) Archival Data ------------------------------------
+  if ("Archival Data" %in% sheet_names) {
+    message("-> Processing High-Rate (HR) Archival Data...")
+    hr_raw <- tryCatch(
+      readxl::read_excel(excel_file, sheet = "Archival Data", skip = 1, guess_max = 100000),
+      error = function(e) NULL
+    )
+    if (!is.null(hr_raw) && nrow(hr_raw) > 0) {
+      dt_col <- grep("date|time", names(hr_raw), ignore.case = TRUE, value = TRUE)[1]
+      dp_col <- grep("depth", names(hr_raw), ignore.case = TRUE, value = TRUE)[1]
+      tp_col <- grep("temp \\(", names(hr_raw), ignore.case = TRUE, value = TRUE)
+      if (length(tp_col) == 0) tp_col <- grep("temp", names(hr_raw), ignore.case = TRUE, value = TRUE)[1] else tp_col <- tp_col[1]
+      lt_col <- grep("^light$", names(hr_raw), ignore.case = TRUE, value = TRUE)[1]
+      
+      if (!is.na(dt_col)) {
+        dt_vals <- if (inherits(hr_raw[[dt_col]], c("POSIXt", "Date"))) {
+          as.POSIXct(hr_raw[[dt_col]], tz = "UTC")
+        } else {
+          suppressWarnings(as.POSIXct(hr_raw[[dt_col]], tz = "UTC"))
+        }
+        
+        hr_df <- data.frame(DateTime = dt_vals)
+        if (!is.na(dp_col)) hr_df$depth <- abs(as.numeric(hr_raw[[dp_col]]))
+        if (!is.na(tp_col)) hr_df$temperature <- as.numeric(hr_raw[[tp_col]])
+        if (!is.na(lt_col)) hr_df$light <- as.numeric(hr_raw[[lt_col]])
+        
+        hr_df <- hr_df[!is.na(hr_df$DateTime), ]
+        all_data[[length(all_data) + 1]] <- standardize_obs(hr_df, c("depth", "temperature", "light"))
+      }
+    }
+  }
+
   # 6. Combine and Format Observations -----------------------------------------
   returnData <- do.call(rbind, all_data)
   if (is.null(returnData) || nrow(returnData) == 0) {
@@ -178,7 +245,7 @@ microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_
   
   # 7. Write Header and Data to eTUFF File -------------------------------------
   message("-> Writing eTUFF header to: ", out_file)
-  tags2etuff::build_meta_head(meta_row = meta_row, filename = out_file, write_hdr = TRUE)
+  tags2etuff::build_meta_head(meta_row = meta_row, filename = out_file, write_hdr = TRUE, metaTypes = metaTypes)
   
   message("-> Appending ", nrow(returnData), " records to: ", out_file)
   data.table::fwrite(
@@ -193,7 +260,7 @@ microwave_to_etuff <- function(excel_file, meta_row, out_file = NULL, obs_types_
 
   # 8. Return canonical etuff R object via read_etuff -------------------------
   message("-> Reading and verifying generated eTUFF object...")
-  res <- tags2etuff::read_etuff(out_file)
+  res <- tags2etuff::read_etuff(out_file, metaTypes = metaTypes)
   message("-> Conversion successful!")
   return(res)
 }

@@ -4,7 +4,13 @@
 \alias{microwave_to_etuff}
 \title{Convert Microwave Telemetry XLS/XLSX to eTUFF file}
 \usage{
-microwave_to_etuff(excel_file, meta_row, out_file = NULL, obs_types_url = NULL)
+microwave_to_etuff(
+  excel_file,
+  meta_row,
+  out_file = NULL,
+  obs_types_url = NULL,
+  meta_types_url = NULL
+)
 }
 \arguments{
 \item{excel_file}{Path to Microwave .xls or .xlsx file}
@@ -14,6 +20,8 @@ microwave_to_etuff(excel_file, meta_row, out_file = NULL, obs_types_url = NULL)
 \item{out_file}{Destination path for the .txt eTUFF file}
 
 \item{obs_types_url}{Optional custom URL/path to eTUFF-ObservationTypes.csv}
+
+\item{meta_types_url}{Optional custom URL/path to eTagMetadataInventory.csv}
 }
 \value{
 An object of class \code{etuff}
