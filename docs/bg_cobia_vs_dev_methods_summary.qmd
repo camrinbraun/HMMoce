@@ -1,0 +1,47 @@
+---
+title: "Summary of Method Changes: `bg-cobia` vs. `dev`"
+format:
+  pdf:
+    geometry:
+      - margin=1in
+    fontsize: 11pt
+    colorlinks: true
+---
+
+## Overview
+
+Relative to `dev`, the `bg-cobia` branch modifies 81 files across `R/`, `DESCRIPTION`, and `NAMESPACE`, modernizing the spatial stack from `raster`/`sp` to `terra`/`sf`, revising observation likelihood combination, adding `RTMB` parameter optimization, optimizing posterior Viterbi decoding, and adding Microwave Telemetry eTUFF ingestion and unit tests.
+
+## 1. Spatial Stack Modernization (`raster` / `sp` $\rightarrow$ `terra` / `sf`)
+
+- Migrated likelihood, grid, bathymetry, and plotting functions (`calc.*`, `get.bath.data.R`, `get.env.R`, `resample.grid.R`, `setup.grid.raster.R`, `plotRD.R`, `getCtr.R`) from `raster::brick` / `Raster*` objects to `terra::rast` / `SpatRaster`.
+- Standardized R source file extensions from `.r` to `.R`.
+
+## 2. Observation Likelihoods and Combination
+
+- **`R/make.L.R` and `R/make.L.pdt.R`:**
+  - Vectorized in-memory `SpatRaster` $\rightarrow$ 3D array conversion.
+  - Multiplicative combination across active observation streams (`Reduce("*", active_mats)`) with an additive fallback if all products collapse.
+  - Land masking on zero-observation days, daily bathymetry masking (`maxDepth` / `bathy`), and `1e-15` interior flooring prior to anchoring `iniloc` and `known.locs`.
+  - `make.L.par.R` and `make.L.mult.R` now delegate to `make.L()`.
+- **`R/calc.glorys.par.R`, `R/calc.glorys.R`, `R/calc.ohc.glorys.par.R`, `R/calc.sst.par.glorys.R`:**
+  - Layer-selective reading via `terra::rast(..., lyrs = depIdx)` and C++ multi-layer focal standard deviation via `terra::focal(..., fun = "sd")`.
+  - Native `deep_ocean` bathymetry constraint (requiring water depth $\ge$ deepest daily dive bin).
+  - Replaced raw product across depth layers with geometric mean ($\exp(\text{mean}(\log L_b))$) and a `1e-3` floor on valid ocean cells.
+- **`R/calc.bathy.R` and `R/calc.bathy.par.R`:**
+  - Migrated to `terra`; `calc.bathy.par()` now wraps `calc.bathy()`.
+- **`R/calc.errEll.R` and `R/calc.lightloc.R`:**
+  - Added bounds checks on latitude so invalid or out-of-domain latitudes fall back cleanly to longitude-only likelihoods.
+- **`R/bin_TempTS.R`:**
+  - Updated binning of time-series depth–temperature records into PDT format.
+
+## 3. HMM Optimization, Filtering, Smoothing, and Viterbi
+
+- **`R/opt.params.R`:** Added automatic-differentiation optimization via `RTMB` (`alg.opt = "rtmb"`).
+- **`R/hmm.filter.R` and `R/hmm.smoother.R`:** Optimized convolution/normalization and fixed endpoint anchoring.
+- **`R/hmm.posteriorviterbi.R`:** Rewrote core dynamic programming (`.pv_viterbi_core`, `.pv_threshold_slices`, `.pv_prep_kern`) for speed, supporting both `"joint"` and `"separate"` two-state approaches.
+
+## 4. Data Ingestion and Testing
+
+- **`R/microwave_to_etuff.R`:** Added converter from Microwave Telemetry `.xls`/`.xlsx` exports (standard PSAT and High-Rate `"Archival Data"` tags) to standardized eTUFF files, with delta-limited record filtering and `curl` SSL fallback.
+- **`tests/testthat/`:** Added unit test suite covering grid construction, likelihoods, `opt.params()`, `hmm.filter()`/`hmm.smoother()`/`calc.track()`, `hmm.posteriorviterbi()`, `bin_TempTS()`, and utilities.
