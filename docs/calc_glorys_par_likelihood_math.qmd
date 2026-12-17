@@ -1,0 +1,58 @@
+---
+title: "Mathematical Implications of Geometric Mean Depth-Layer Combination in `calc.glorys.par()`"
+format:
+  pdf:
+    geometry:
+      - margin=1in
+    fontsize: 11pt
+    colorlinks: true
+---
+
+## Overview
+
+In `R/calc.glorys.par.R`, daily 3D temperature-profile likelihoods across active depth bins $b = 1, \dots, B$ were changed from a raw product across depth layers to a geometric mean:
+
+$$
+L_{\text{prod}}(x) = \prod_{b=1}^{B} L_b(x)
+\quad \longrightarrow \quad
+L_{\text{geom}}(x) = \exp\!\left(\frac{1}{B} \sum_{b=1}^{B} \log L_b(x)\right) = \left(\prod_{b=1}^{B} L_b(x)\right)^{1/B}
+$$
+
+Combined with a `1e-3` floor on `deep_ocean` cells (`lik.try[deep_ocean & (is.na(lik.try) | lik.try < 1e-3)] <- 1e-3`), this choice has four main mathematical consequences.
+
+## 1. Likelihood Tempering (Correcting Pseudo-Replication)
+
+Taking the raw product $\prod_{b=1}^{B} L_b(x)$ assumes that all $B$ depth-bin temperature observations on a given day are conditionally independent. Because ocean temperature profiles are strongly autocorrelated with depth, adjacent depth bins carry redundant spatial information. Multiplying them directly overcounts correlated evidence by roughly a factor of $B$, producing an artificially spiked likelihood surface.
+
+Raising the joint product to the power $1/B$ is **likelihood tempering**: it treats the daily depth-temperature profile as **1 effective observation** (average log-likelihood per active depth bin) rather than $B$ independent observations.
+
+## 2. Consistent Daily Sharpness Across Variable Dive Depths
+
+Under $\prod_{b=1}^{B} L_b(x)$, a day where the animal samples $B = 20$ depth bins has $10\times$ the log-likelihood dynamic range of a shallow day with $B = 2$ depth bins:
+
+$$
+\log L_{\text{prod}}(x) = \sum_{b=1}^{B} \log L_b(x)
+\qquad \text{vs.} \qquad
+\log L_{\text{geom}}(x) = \frac{1}{B} \sum_{b=1}^{B} \log L_b(x)
+$$
+
+Under $L_{\text{geom}}(x)$, the log-likelihood scale is invariant to the number of depth bins $B_t$ sampled on day $t$, so `L.glorys` maintains consistent spatial contrast from day to day when combined with other likelihoods in `make.L()`.
+
+## 3. Relative Weighting in `make.L()` and `opt.params()`
+
+In `make.L()`, each active data stream (`light`, `sst`, `glorys`, `ohc`) is normalized by its daily maximum before multiplication:
+
+$$
+\tilde{L}_{\text{geom}}(x) = \frac{L_{\text{geom}}(x)}{\max_{x'} L_{\text{geom}}(x')} = \left(\frac{L_{\text{prod}}(x)}{\max_{x'} L_{\text{prod}}(x')}\right)^{1/B}
+$$
+
+Because $0 \le \tilde{L}_{\text{prod}}(x) \le 1$, taking the $1/B$ power flattens the surface (the log-ratio between the best cell and any suboptimal cell shrinks by a factor of $1/B$). Consequently:
+
+- `L.light` and `L.sst` exert more relative pull in `make.L()` than under the untempered product.
+- `opt.params()` and `hmm.filter()` typically experience less artificial pinning to single-day profile noise and may infer slightly larger diffusion ($\sigma$) parameters.
+- Negative log-likelihood (NLL) and AIC values from `hmm.filter()` are not directly comparable between runs using $L_{\text{prod}}$ versus $L_{\text{geom}}$, because the observation likelihood scale itself has changed.
+
+## 4. Numerical Stability and Missing-Bin Behavior
+
+- **No basin-wide collapse or underflow:** With the `1e-3` floor on `deep_ocean` cells, a single mismatched or divergent depth bin contributes $\frac{1}{B} \log(10^{-3})$ rather than multiplying the entire cell to $0$ (`prod = 0`) or underflowing IEEE 754 double precision when $B$ is large.
+- **Uniform bin count across ocean cells:** Because `deep_ocean` floors every active bin to $\ge 10^{-3}$, `n_valid` equals `length(use.idx)` uniformly across all valid ocean cells (while `!deep_ocean` cells remain `NA`), ensuring cells are never compared across unequal numbers of depth bins.
